@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+RESET='\033[0m'
+
+current_branch=$(git branch --show-current)
+
+# Collect branches (exclude current branch)
+branches=()
+while IFS= read -r branch; do
+  branch=$(echo "$branch" | sed 's/^[* ] //' | xargs)
+  [[ "$branch" == "$current_branch" ]] && continue
+  [[ -z "$branch" ]] && continue
+  branches+=("$branch")
+done < <(git branch)
+
+if [[ ${#branches[@]} -eq 0 ]]; then
+  echo -e "${GREEN}No other local branches to delete.${RESET}"
+  exit 0
+fi
+
+# Pre-compute merged status
+merged_status=()
+for branch in "${branches[@]}"; do
+  if git merge-base --is-ancestor "$branch" "$current_branch" 2>/dev/null; then
+    merged_status+=(1)
+  else
+    merged_status+=(0)
+  fi
+done
+
+# ── Interactive multi-select UI ──
+
+cursor=0
+selected=()
+for i in "${!branches[@]}"; do
+  selected+=(0)
+done
+
+# Save terminal state and hide cursor
+cleanup() {
+  tput cnorm 2>/dev/null  # show cursor
+  stty "$saved_tty" 2>/dev/null
+}
+saved_tty=$(stty -g)
+trap cleanup EXIT
+tput civis  # hide cursor
+
+draw_list() {
+  local total=${#branches[@]}
+
+  # Move cursor up to redraw (skip on first draw)
+  if [[ "${first_draw:-1}" -eq 0 ]]; then
+    tput cuu $((total + 5))  # branches + header lines
+  fi
+  first_draw=0
+
+  # Clear and draw header
+  tput el
+  echo -e "${BOLD}Current branch: ${CYAN}${current_branch}${RESET}"
+  tput el
+  echo -e "${BOLD}Local branches:${RESET}  ${DIM}(↑↓ move, Space select, a=all, m=merged, Enter confirm, q=quit)${RESET}"
+  tput el
+  echo ""
+
+  for i in "${!branches[@]}"; do
+    tput el
+    local branch="${branches[$i]}"
+
+    # Checkbox
+    if [[ "${selected[$i]}" -eq 1 ]]; then
+      local check="${GREEN}◉${RESET}"
+    else
+      local check="${DIM}○${RESET}"
+    fi
+
+    # Merged tag
+    if [[ "${merged_status[$i]}" -eq 1 ]]; then
+      local tag="${GREEN}(merged)${RESET}"
+    else
+      local tag="${YELLOW}(not merged)${RESET}"
+    fi
+
+    # Cursor highlight
+    if [[ "$i" -eq "$cursor" ]]; then
+      printf "  ${BOLD}▸${RESET} %b %-50s %b\n" "$check" "$branch" "$tag"
+    else
+      printf "    %b %-50s %b\n" "$check" "$branch" "$tag"
+    fi
+  done
+
+  tput el
+  echo ""
+  tput el
+
+  # Show selection count
+  local count=0
+  for s in "${selected[@]}"; do ((count += s)) || true; done
+  echo -e "${DIM}${count} branch(es) selected${RESET}"
+}
+
+read_key() {
+  local key char1 char2
+  IFS= read -rsn1 key
+  case "$key" in
+    $'\x1b')
+      IFS= read -rsn1 char1 || true
+      IFS= read -rsn1 char2 || true
+      case "${char1}${char2}" in
+        '[A') echo "up" ;;
+        '[B') echo "down" ;;
+        *) echo "escape" ;;
+      esac
+      ;;
+    ' ') echo "space" ;;
+    'a') echo "all" ;;
+    'm') echo "merged" ;;
+    'q') echo "quit" ;;
+    '') echo "enter" ;;
+    *) echo "other" ;;
+  esac
+}
+
+# Main interactive loop
+first_draw=1
+draw_list
+
+while true; do
+  key=$(read_key)
+  case "$key" in
+    up)
+      [[ "$cursor" -gt 0 ]] && cursor=$((cursor - 1))
+      ;;
+    down)
+      [[ "$cursor" -lt $((${#branches[@]} - 1)) ]] && cursor=$((cursor + 1))
+      ;;
+    space)
+      if [[ "${selected[$cursor]}" -eq 1 ]]; then
+        selected[$cursor]=0
+      else
+        selected[$cursor]=1
+      fi
+      ;;
+    all)
+      # Toggle all: if all selected, deselect all; otherwise select all
+      all_on=1
+      for s in "${selected[@]}"; do
+        [[ "$s" -eq 0 ]] && all_on=0 && break
+      done
+      for i in "${!selected[@]}"; do
+        if [[ "$all_on" -eq 1 ]]; then
+          selected[$i]=0
+        else
+          selected[$i]=1
+        fi
+      done
+      ;;
+    merged)
+      # Toggle merged: if all merged selected, deselect them; otherwise select all merged
+      merged_on=1
+      for i in "${!branches[@]}"; do
+        if [[ "${merged_status[$i]}" -eq 1 && "${selected[$i]}" -eq 0 ]]; then
+          merged_on=0
+          break
+        fi
+      done
+      for i in "${!branches[@]}"; do
+        if [[ "${merged_status[$i]}" -eq 1 ]]; then
+          if [[ "$merged_on" -eq 1 ]]; then
+            selected[$i]=0
+          else
+            selected[$i]=1
+          fi
+        fi
+      done
+      ;;
+    enter)
+      break
+      ;;
+    quit|escape)
+      echo ""
+      echo "Cancelled."
+      exit 0
+      ;;
+  esac
+  draw_list
+done
+
+# Restore terminal
+tput cnorm
+stty "$saved_tty"
+trap - EXIT
+
+# Collect selected indices
+selected_indices=()
+for i in "${!selected[@]}"; do
+  [[ "${selected[$i]}" -eq 1 ]] && selected_indices+=("$i")
+done
+
+if [[ ${#selected_indices[@]} -eq 0 ]]; then
+  echo ""
+  echo "No branches selected."
+  exit 0
+fi
+
+# ── Confirmation and deletion ──
+
+echo ""
+echo -e "${BOLD}Branches to delete:${RESET}"
+has_unmerged=false
+for idx in "${selected_indices[@]}"; do
+  branch="${branches[$idx]}"
+  if [[ "${merged_status[$idx]}" -eq 1 ]]; then
+    echo -e "  ${RED}✕${RESET} $branch ${GREEN}(merged)${RESET}"
+  else
+    echo -e "  ${RED}✕${RESET} $branch ${YELLOW}(not merged)${RESET}"
+    has_unmerged=true
+  fi
+done
+
+echo ""
+if $has_unmerged; then
+  echo -e "${YELLOW}⚠  Some branches are not merged and may contain unrecoverable work.${RESET}"
+fi
+
+read -rp "Confirm delete? [y/N] " confirm
+[[ "$confirm" != [yY] ]] && echo "Cancelled." && exit 0
+
+echo ""
+for idx in "${selected_indices[@]}"; do
+  branch="${branches[$idx]}"
+  if [[ "${merged_status[$idx]}" -eq 1 ]]; then
+    flag="-d"
+  else
+    flag="-D"
+  fi
+  if git branch "$flag" "$branch" 2>&1; then
+    echo -e "  ${GREEN}✓${RESET} Deleted $branch"
+  else
+    echo -e "  ${RED}✗${RESET} Failed to delete $branch"
+  fi
+done
+
+echo ""
+echo -e "${GREEN}Done.${RESET}"
